@@ -79,7 +79,20 @@ def search():
     except (TypeError, ValueError):
         return jsonify({"error": "Maximum price must be a number."}), 400
 
-    include_details = bool(body.get("include_details", True))
+    include_details = bool(body.get("include_details", False))
+    try:
+        limit = int(body.get("limit", 40))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Limit must be a number."}), 400
+    limit = max(1, min(60, limit))
+    try:
+        min_rating = float(body["min_rating"]) if body.get("min_rating") not in (None, "") else None
+        min_reviews = int(body["min_reviews"]) if body.get("min_reviews") not in (None, "") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Minimum rating/reviews must be numbers."}), 400
+    sort = str(body.get("sort", "amazon"))
+    if sort not in ("amazon", "score", "price_asc", "price_desc", "rating", "reviews"):
+        return jsonify({"error": "Unknown sort."}), 400
 
     try:
         data = serpapi({
@@ -102,26 +115,51 @@ def search():
             price = money_value(item)
             if max_price is not None and (price is None or price > max_price):
                 continue
+            try:
+                rating_val = float(item.get("rating")) if item.get("rating") is not None else None
+            except (TypeError, ValueError):
+                rating_val = None
+            try:
+                reviews_val = int(item.get("reviews")) if item.get("reviews") is not None else None
+            except (TypeError, ValueError):
+                reviews_val = None
+            if min_rating is not None and (rating_val is None or rating_val < min_rating):
+                continue
+            if min_reviews is not None and (reviews_val is None or reviews_val < min_reviews):
+                continue
             cleaned.append({
                 "asin": asin,
                 "title": title,
                 "link": link or f"https://www.amazon.com/dp/{asin}/",
                 "price": item.get("price"),
                 "numeric_price": price,
-                "rating": item.get("rating"),
-                "review_count": item.get("reviews"),
+                "rating": rating_val,
+                "review_count": reviews_val,
                 "image": item.get("thumbnail"),
                 "sponsored": bool(item.get("sponsored")),
                 "bought_last_month": item.get("bought_last_month"),
+                "position": len(cleaned) + 1,
                 "score": round(relevance_score(item, query), 1),
                 "score_note": "Heuristic based on title relevance, rating, and review-count confidence; not an independent lab test."
             })
 
-        cleaned.sort(key=lambda x: (x["score"], x["review_count"] or 0), reverse=True)
-        top = cleaned[:5]
+        if sort == "price_asc":
+            cleaned.sort(key=lambda x: (x["numeric_price"] is None, x["numeric_price"] or 0))
+        elif sort == "price_desc":
+            cleaned.sort(key=lambda x: (x["numeric_price"] is not None, x["numeric_price"] or 0), reverse=True)
+        elif sort == "rating":
+            cleaned.sort(key=lambda x: (x["rating"] or 0, x["review_count"] or 0), reverse=True)
+        elif sort == "reviews":
+            cleaned.sort(key=lambda x: (x["review_count"] or 0, x["rating"] or 0), reverse=True)
+        elif sort == "score":
+            cleaned.sort(key=lambda x: (x["score"], x["review_count"] or 0), reverse=True)
+        # sort == "amazon": keep Amazon's own result order, untouched
+        top = cleaned[:limit]
+        credits_used = 1
 
         if include_details:
             for product in top:
+                credits_used += 1
                 try:
                     detail = serpapi({
                         "engine": "amazon_product",
@@ -144,7 +182,9 @@ def search():
             "query": query,
             "count_returned": len(top),
             "candidate_count": len(cleaned),
-            "ranking_note": "Sponsored status is shown, but sponsored listings are not automatically ranked higher. Scores are screening aids, not verified quality judgments.",
+            "ranking_note": "Results are in Amazon's own order with live prices and ratings. Sponsored listings are labeled. No price or rating filters are applied unless you set them.",
+            "sort": sort,
+            "credits_used": credits_used,
             "products": top
         })
 
@@ -153,6 +193,40 @@ def search():
         return jsonify({"error": f"Product search provider returned HTTP {status_code}. Check your API account/limits and try again."}), 502
     except Exception as exc:
         return jsonify({"error": f"Search failed: {str(exc)[:400]}"}), 502
+
+
+@app.get("/api/product/<asin>")
+def product(asin):
+    if not re.fullmatch(r"[A-Z0-9]{10}", asin or ""):
+        return jsonify({"error": "Invalid ASIN."}), 400
+    if not SERPAPI_KEY:
+        return jsonify({"error": "The app needs a SerpApi key. Add SERPAPI_KEY in the hosting provider's environment variables."}), 503
+    try:
+        detail = serpapi({
+            "engine": "amazon_product",
+            "amazon_domain": "amazon.com",
+            "asin": asin
+        }).get("product_results", {})
+        return jsonify({
+            "asin": asin,
+            "title": detail.get("title"),
+            "link": f"https://www.amazon.com/dp/{asin}/",
+            "price": detail.get("price"),
+            "numeric_price": money_value(detail),
+            "rating": detail.get("rating"),
+            "review_count": detail.get("reviews") if isinstance(detail.get("reviews"), int) else None,
+            "image": detail.get("thumbnail") or (detail.get("images")[0] if isinstance(detail.get("images"), list) and detail.get("images") else None),
+            "description": detail.get("description") or "",
+            "brand": detail.get("brand") or "",
+            "features": detail.get("feature_bullets") or [],
+            "specifications": detail.get("product_details") or {},
+            "credits_used": 1
+        })
+    except requests.HTTPError as exc:
+        status_code = exc.response.status_code if exc.response is not None else 502
+        return jsonify({"error": f"Product search provider returned HTTP {status_code}. Check your API account/limits and try again."}), 502
+    except Exception as exc:
+        return jsonify({"error": f"Product lookup failed: {str(exc)[:400]}"}), 502
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")))
